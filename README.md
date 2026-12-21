@@ -711,6 +711,8 @@ spec:
 
 When auto-scaling is enabled, the HPA owns the replica count: the operator preserves the workload's current `replicas` on every reconcile, and `spec.availability.replicas` (including writes via `kubectl scale`) is ignored.
 
+An HPA does not act on a workload that is at zero replicas. When an auto-scaled instance resumes from `spec.suspended: true`, the operator therefore starts the server at `minReplicas` (after the managed database is ready, if `suspendPolicy: scale-to-zero` stopped it), and the HPA takes over from there. To stop an auto-scaled instance, use `spec.suspended`: the operator undoes a manual scale of the workload to zero.
+
 #### Pod Disruption Budget
 
 ```yaml

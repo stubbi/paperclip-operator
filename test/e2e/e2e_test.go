@@ -404,6 +404,28 @@ spec:
 				return err != nil
 			}
 
+			// resumeDatabaseFirst clears spec.suspended and checks that the app
+			// StatefulSet leaves zero, and only once the database is ready.
+			resumeDatabaseFirst := func() {
+				out, err := utils.Run(exec.Command("kubectl", "patch", "instance", inst, "-n", instNS, "--type", "merge",
+					"-p", `{"spec":{"suspended":false}}`))
+				Expect(err).NotTo(HaveOccurred(), "patch failed: %s", out)
+				appScaled := false
+				for deadline := time.Now().Add(8 * time.Minute); time.Now().Before(deadline); time.Sleep(time.Second) {
+					// Read the app first: the database only turns ready once, so a
+					// later read cannot hide an app that started too early.
+					appReplicas := get("statefulset", inst, "{.spec.replicas}")
+					if appReplicas == "" || appReplicas == "0" {
+						continue
+					}
+					Expect(get("statefulset", db, "{.status.readyReplicas}")).To(Equal("1"),
+						"app StatefulSet scaled to %s before the managed database was ready", appReplicas)
+					appScaled = true
+					break
+				}
+				Expect(appScaled).To(BeTrue(), "app StatefulSet was not scaled up after resume")
+			}
+
 			By("writing a marker row into the managed database")
 			Eventually(stsReady(instNS, db), 2*time.Minute, 5*time.Second).Should(Succeed())
 			psql("CREATE TABLE IF NOT EXISTS e2e_suspend_marker (v text); INSERT INTO e2e_suspend_marker VALUES ('kept')")
@@ -445,23 +467,7 @@ spec:
 			Expect(get("pvc", pvc, "{.metadata.uid}")).To(Equal(pvcUID), "database PVC was replaced")
 
 			By("resuming: the app must not be scaled up before the database is ready")
-			out, err = utils.Run(exec.Command("kubectl", "patch", "instance", inst, "-n", instNS, "--type", "merge",
-				"-p", `{"spec":{"suspended":false}}`))
-			Expect(err).NotTo(HaveOccurred(), "patch failed: %s", out)
-			appScaled := false
-			for deadline := time.Now().Add(8 * time.Minute); time.Now().Before(deadline); time.Sleep(time.Second) {
-				// Read the app first: the database only turns ready once, so a
-				// later read cannot hide an app that started too early.
-				appReplicas := get("statefulset", inst, "{.spec.replicas}")
-				if appReplicas == "" || appReplicas == "0" {
-					continue
-				}
-				Expect(get("statefulset", db, "{.status.readyReplicas}")).To(Equal("1"),
-					"app StatefulSet scaled to %s before the managed database was ready", appReplicas)
-				appScaled = true
-				break
-			}
-			Expect(appScaled).To(BeTrue(), "app StatefulSet was not scaled up after resume")
+			resumeDatabaseFirst()
 
 			By("waiting for the app to be ready again")
 			Eventually(stsReady(instNS, inst), 8*time.Minute, 10*time.Second).Should(Succeed())
@@ -474,6 +480,23 @@ spec:
 			By("verifying the data and the PVC survived the stop")
 			Expect(get("pvc", pvc, "{.metadata.uid}")).To(Equal(pvcUID), "database PVC was replaced")
 			Expect(psql("SELECT v FROM e2e_suspend_marker")).To(Equal("kept"))
+
+			By("suspending again with autoscaling enabled")
+			out, err = utils.Run(exec.Command("kubectl", "patch", "instance", inst, "-n", instNS, "--type", "merge",
+				"-p", `{"spec":{"suspended":true,"availability":{"autoScaling":{"enabled":true,"minReplicas":1,"maxReplicas":2}}}}`))
+			Expect(err).NotTo(HaveOccurred(), "patch failed: %s", out)
+			Eventually(func(g Gomega) {
+				g.Expect(get("statefulset", db, "{.spec.replicas}")).To(Equal("0"))
+				g.Expect(get("statefulset", inst, "{.spec.replicas}")).To(Equal("0"))
+				g.Expect(dbPodGone()).To(BeTrue(), "database pod still exists")
+				// The HPA controller has seen the target at zero and gave up on it.
+				g.Expect(get("hpa", inst, `{.status.conditions[?(@.type=="ScalingActive")].reason}`)).
+					To(Equal("ScalingDisabled"))
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("resuming with autoscaling: the operator brings the app back, after the database")
+			resumeDatabaseFirst()
+			Eventually(stsReady(instNS, inst), 8*time.Minute, 10*time.Second).Should(Succeed())
 		})
 
 		It("renders env for AWS Secrets Manager, E2B, and app-native backup", func() {

@@ -933,11 +933,12 @@ func (r *InstanceReconciler) reconcileDeployment(ctx context.Context, instance *
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, obj, func() error {
 		obj.Labels = desired.Labels
 		// When HPA is enabled, preserve the current replica count to avoid
-		// fighting the autoscaler on every reconcile. Suspended takes priority:
-		// scale-to-zero must win over the autoscaler's last-known count. So
-		// does waiting for the managed database after a suspend.
+		// fighting the autoscaler on every reconcile, except for the zero a
+		// suspend leaves behind (see AutoscaledReplicas). Suspended takes
+		// priority: scale-to-zero must win over the autoscaler's last-known
+		// count. So does waiting for the managed database after a suspend.
 		if as := instance.Spec.Availability.AutoScaling; as != nil && as.Enabled && obj.Spec.Replicas != nil && !instance.Spec.Suspended && !waitForDatabase {
-			desired.Spec.Replicas = obj.Spec.Replicas
+			desired.Spec.Replicas = resources.Ptr(resources.AutoscaledReplicas(instance, *obj.Spec.Replicas))
 		}
 		obj.Spec = desired.Spec
 		return controllerutil.SetControllerReference(instance, obj, r.Scheme)
@@ -1111,11 +1112,12 @@ func (r *InstanceReconciler) reconcileStatefulSet(ctx context.Context, instance 
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, obj, func() error {
 		obj.Labels = desired.Labels
 		// When HPA is enabled, preserve the current replica count to avoid
-		// fighting the autoscaler on every reconcile. Suspended takes priority:
-		// scale-to-zero must win over the autoscaler's last-known count. So
-		// does waiting for the managed database after a suspend.
+		// fighting the autoscaler on every reconcile, except for the zero a
+		// suspend leaves behind (see AutoscaledReplicas). Suspended takes
+		// priority: scale-to-zero must win over the autoscaler's last-known
+		// count. So does waiting for the managed database after a suspend.
 		if as := instance.Spec.Availability.AutoScaling; as != nil && as.Enabled && obj.Spec.Replicas != nil && !instance.Spec.Suspended && !waitForDatabase {
-			desired.Spec.Replicas = obj.Spec.Replicas
+			desired.Spec.Replicas = resources.Ptr(resources.AutoscaledReplicas(instance, *obj.Spec.Replicas))
 		}
 		obj.Spec = desired.Spec
 		return controllerutil.SetControllerReference(instance, obj, r.Scheme)

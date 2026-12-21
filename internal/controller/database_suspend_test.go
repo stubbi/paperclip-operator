@@ -104,6 +104,15 @@ var _ = Describe("Managed database suspend policy", func() {
 		ExpectWithOffset(1, k8sClient.Status().Update(ctx, sts)).To(Succeed())
 	}
 
+	// markDatabaseStopped stands in for the StatefulSet controller after the
+	// database pod is gone: no replicas at the current generation.
+	markDatabaseStopped := func(nn types.NamespacedName) {
+		sts := &appsv1.StatefulSet{}
+		ExpectWithOffset(1, k8sClient.Get(ctx, dbKey(nn), sts)).To(Succeed())
+		sts.Status = appsv1.StatefulSetStatus{ObservedGeneration: sts.Generation}
+		ExpectWithOffset(1, k8sClient.Status().Update(ctx, sts)).To(Succeed())
+	}
+
 	backupSpec := func() *paperclipv1alpha1.BackupSpec {
 		return &paperclipv1alpha1.BackupSpec{
 			Schedule: "0 3 * * *",
@@ -268,6 +277,145 @@ var _ = Describe("Managed database suspend policy", func() {
 		reconcileN(ctx, r, nn, 1)
 		Expect(k8sClient.Get(ctx, nn, deploy)).To(Succeed())
 		Expect(*deploy.Spec.Replicas).To(Equal(int32(1)))
+	})
+
+	// An HPA does not act on a target at zero replicas, so the operator has to
+	// bring the server back above zero itself. envtest runs no HPA controller:
+	// the count seen here is the one the operator sets.
+	DescribeTable("brings an autoscaled server back above zero on resume",
+		func(name, workload, policy string) {
+			nn := types.NamespacedName{Name: name, Namespace: "default"}
+			defer cleanup(nn)
+			stopsDatabase := policy == paperclipv1alpha1.ManagedDatabaseSuspendScaleToZero
+
+			serverReplicas := func() int32 {
+				if workload == "Deployment" {
+					deploy := &appsv1.Deployment{}
+					ExpectWithOffset(1, k8sClient.Get(ctx, nn, deploy)).To(Succeed())
+					return *deploy.Spec.Replicas
+				}
+				return stsReplicas(nn)
+			}
+
+			By("creating a running Instance with autoscaling enabled")
+			Expect(k8sClient.Create(ctx, &paperclipv1alpha1.Instance{
+				ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+				Spec: paperclipv1alpha1.InstanceSpec{
+					Image:    paperclipv1alpha1.ImageSpec{Tag: "v1.0.0"},
+					Workload: workload,
+					Storage: paperclipv1alpha1.StorageSpec{
+						Persistence: paperclipv1alpha1.PersistenceSpec{Enabled: resources.Ptr(false)},
+					},
+					Availability: paperclipv1alpha1.AvailabilitySpec{
+						AutoScaling: &paperclipv1alpha1.AutoScalingSpec{
+							Enabled: true, MinReplicas: resources.Ptr(int32(2)), MaxReplicas: 5,
+						},
+					},
+					Database: paperclipv1alpha1.DatabaseSpec{
+						Mode:    "managed",
+						Managed: paperclipv1alpha1.ManagedDatabaseSpec{SuspendPolicy: policy},
+					},
+				},
+			})).To(Succeed())
+			r := &InstanceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			reconcileN(ctx, r, nn, 2)
+			markDatabaseReady(nn)
+			Expect(serverReplicas()).To(BeNumerically(">", 0))
+
+			By("suspending: the server goes to zero although the HPA is enabled")
+			updateInstance(nn, func(i *paperclipv1alpha1.Instance) { i.Spec.Suspended = true })
+			reconcileN(ctx, r, nn, 1)
+			Expect(serverReplicas()).To(Equal(int32(0)))
+
+			if stopsDatabase {
+				By("resuming: the database starts first and the server is held at zero")
+				Expect(stsReplicas(dbKey(nn))).To(Equal(int32(0)))
+				markDatabaseStopped(nn)
+				reconcileN(ctx, r, nn, 1)
+				updateInstance(nn, func(i *paperclipv1alpha1.Instance) { i.Spec.Suspended = false })
+				reconcileN(ctx, r, nn, 3)
+				Expect(stsReplicas(dbKey(nn))).To(Equal(int32(1)))
+				Expect(serverReplicas()).To(Equal(int32(0)))
+				Expect(condition(nn, ConditionDatabaseReady).Reason).To(Equal("DatabaseResuming"))
+				markDatabaseReady(nn)
+			} else {
+				By("resuming: the database never stopped, so nothing holds the server")
+				Expect(stsReplicas(dbKey(nn))).To(Equal(int32(1)))
+				updateInstance(nn, func(i *paperclipv1alpha1.Instance) { i.Spec.Suspended = false })
+			}
+
+			By("verifying the server starts at minReplicas once it is released")
+			reconcileN(ctx, r, nn, 1)
+			Expect(serverReplicas()).To(Equal(int32(2)))
+
+			By("verifying the operator still leaves the autoscaler's own count alone")
+			if workload == "Deployment" {
+				deploy := &appsv1.Deployment{}
+				Expect(k8sClient.Get(ctx, nn, deploy)).To(Succeed())
+				deploy.Spec.Replicas = resources.Ptr(int32(4))
+				Expect(k8sClient.Update(ctx, deploy)).To(Succeed())
+			} else {
+				sts := &appsv1.StatefulSet{}
+				Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+				sts.Spec.Replicas = resources.Ptr(int32(4))
+				Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+			}
+			reconcileN(ctx, r, nn, 2)
+			Expect(serverReplicas()).To(Equal(int32(4)))
+		},
+		Entry("StatefulSet, database stopped", "dbsuspend-hpa-sts", "StatefulSet", "scale-to-zero"),
+		Entry("Deployment, database stopped", "dbsuspend-hpa-deploy", "Deployment", "scale-to-zero"),
+		Entry("StatefulSet, database kept running", "dbsuspend-hpa-sts-keep", "StatefulSet", "keep-running"),
+		Entry("Deployment, database kept running", "dbsuspend-hpa-deploy-keep", "Deployment", "keep-running"),
+	)
+
+	It("starts the database again when the policy goes back to keep-running while suspended", func() {
+		nn := types.NamespacedName{Name: "dbsuspend-policy-switch", Namespace: "default"}
+		defer cleanup(nn)
+
+		By("creating a suspended Instance with a stopped database and a backup schedule")
+		Expect(k8sClient.Create(ctx, &paperclipv1alpha1.Instance{
+			ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+			Spec: paperclipv1alpha1.InstanceSpec{
+				Image:     paperclipv1alpha1.ImageSpec{Tag: "v1.0.0"},
+				Suspended: true,
+				Database: paperclipv1alpha1.DatabaseSpec{
+					Mode:    "managed",
+					Managed: paperclipv1alpha1.ManagedDatabaseSpec{SuspendPolicy: "scale-to-zero"},
+				},
+				Backup: backupSpec(),
+			},
+		})).To(Succeed())
+		r := &InstanceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+		reconcileN(ctx, r, nn, 2)
+		Expect(stsReplicas(dbKey(nn))).To(Equal(int32(0)))
+		Expect(cronJobSuspended(nn)).To(BeTrue())
+
+		By("switching the policy to keep-running without touching spec.suspended")
+		updateInstance(nn, func(i *paperclipv1alpha1.Instance) {
+			i.Spec.Database.Managed.SuspendPolicy = "keep-running"
+		})
+		reconcileN(ctx, r, nn, 3)
+
+		By("verifying the database starts, the server stays at zero and the backup schedule waits")
+		Expect(stsReplicas(dbKey(nn))).To(Equal(int32(1)))
+		Expect(stsReplicas(nn)).To(Equal(int32(0)))
+		Expect(condition(nn, ConditionDatabaseReady).Status).To(Equal(metav1.ConditionFalse))
+		Expect(condition(nn, ConditionDatabaseReady).Reason).To(Equal("DatabaseResuming"))
+		Expect(cronJobSuspended(nn)).To(BeTrue())
+		Expect(condition(nn, ConditionBackupReady).Reason).To(Equal("BackupSuspended"))
+		Expect(getInstance(nn).Status.Phase).To(Equal(paperclipv1alpha1.PhaseSuspended))
+
+		By("marking the database ready: only the backup schedule is released")
+		markDatabaseReady(nn)
+		reconcileN(ctx, r, nn, 2)
+		Expect(condition(nn, ConditionDatabaseReady).Status).To(Equal(metav1.ConditionTrue))
+		Expect(condition(nn, ConditionDatabaseReady).Reason).To(Equal("DatabaseProvisioned"))
+		Expect(cronJobSuspended(nn)).To(BeFalse())
+		Expect(condition(nn, ConditionBackupReady).Reason).To(Equal("BackupProvisioned"))
+		Expect(stsReplicas(nn)).To(Equal(int32(0)))
+		Expect(getInstance(nn).Status.Phase).To(Equal(paperclipv1alpha1.PhaseSuspended))
+		Expect(condition(nn, ConditionSuspended).Message).NotTo(ContainSubstring("managed database"))
 	})
 
 	It("stops the database when spec.database.mode is defaulted by the API server", func() {

@@ -129,6 +129,22 @@ func WorkloadReplicas(instance *paperclipv1alpha1.Instance) int32 {
 	return EffectiveReplicas(instance)
 }
 
+// AutoscaledReplicas returns the replica count to apply to a server workload
+// that an enabled HPA scales, given the workload's current count. The current
+// count is kept so the operator does not fight the autoscaler. A count of
+// zero is what a suspend leaves behind, and an HPA does not act on a target
+// that is at zero, so the workload starts again at autoScaling.minReplicas
+// (at least one) and the HPA takes over from there.
+func AutoscaledReplicas(instance *paperclipv1alpha1.Instance, current int32) int32 {
+	if current > 0 {
+		return current
+	}
+	if as := instance.Spec.Availability.AutoScaling; as != nil && as.MinReplicas != nil && *as.MinReplicas > 1 {
+		return *as.MinReplicas
+	}
+	return 1
+}
+
 // IsManagedDatabase reports whether the operator runs PostgreSQL for the
 // instance: spec.database.mode is "managed" or unset.
 func IsManagedDatabase(instance *paperclipv1alpha1.Instance) bool {

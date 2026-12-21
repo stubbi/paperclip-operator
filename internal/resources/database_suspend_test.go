@@ -150,3 +150,32 @@ func TestSuspendPolicyLeavesOtherObjectsUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// TestAutoscaledReplicas covers the count the controller applies to a server
+// workload with an HPA: the autoscaler's count is kept, and the zero left by
+// a suspend becomes minReplicas, because an HPA does not scale from zero.
+func TestAutoscaledReplicas(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		minReplicas *int32
+		current     int32
+		want        int32
+	}{
+		{"keeps the autoscaler's count", Ptr(int32(2)), 5, 5},
+		{"keeps a count below minReplicas for the HPA to raise", Ptr(int32(3)), 1, 1},
+		{"starts at minReplicas from zero", Ptr(int32(3)), 0, 3},
+		{"starts at one from zero when minReplicas is unset", nil, 0, 1},
+		{"starts at one from zero when minReplicas is zero", Ptr(int32(0)), 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instance := &paperclipv1alpha1.Instance{}
+			instance.Spec.Availability.AutoScaling = &paperclipv1alpha1.AutoScalingSpec{
+				Enabled:     true,
+				MinReplicas: tc.minReplicas,
+			}
+			if got := AutoscaledReplicas(instance, tc.current); got != tc.want {
+				t.Errorf("AutoscaledReplicas(current=%d) = %d, want %d", tc.current, got, tc.want)
+			}
+		})
+	}
+}
