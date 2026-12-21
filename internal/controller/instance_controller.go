@@ -100,6 +100,21 @@ const (
 	// ConditionTailscaleReady indicates the Tailscale serve-config is reconciled.
 	ConditionTailscaleReady = "TailscaleReady"
 
+	// ReasonDatabaseProvisioned is the DatabaseReady reason for a managed
+	// database that runs normally.
+	ReasonDatabaseProvisioned = "DatabaseProvisioned"
+	// ReasonDatabaseSuspending is the DatabaseReady reason while the managed
+	// database drains after spec.database.managed.suspendPolicy=scale-to-zero
+	// stopped it.
+	ReasonDatabaseSuspending = "DatabaseSuspending"
+	// ReasonDatabaseSuspended is the DatabaseReady reason once the managed
+	// database has been scaled to zero by its suspend policy.
+	ReasonDatabaseSuspended = "DatabaseSuspended"
+	// ReasonDatabaseResuming is the DatabaseReady reason while the managed
+	// database starts again after such a stop. The server workload and the
+	// backup CronJob wait until it is ready.
+	ReasonDatabaseResuming = "DatabaseResuming"
+
 	// ModeManaged is the value for managed resource modes (database, redis).
 	ModeManaged = "managed"
 
@@ -278,6 +293,11 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if err := r.reconcileManagedDatabase(ctx, instance); err != nil {
 			return r.handleError(ctx, instance, "Database", err)
 		}
+	} else if databaseSuspendReason(instance) {
+		// The database mode moved away from managed while the managed
+		// database was stopped or starting: drop the stale condition so it
+		// cannot hold the Ready aggregate.
+		meta.RemoveStatusCondition(&instance.Status.Conditions, ConditionDatabaseReady)
 	}
 
 	// 3. PVC (if persistence enabled)
@@ -653,16 +673,76 @@ func (r *InstanceReconciler) reconcileManagedDatabase(ctx context.Context, insta
 	}
 	instance.Status.ManagedResources.DatabaseStatefulSet = stsObj.Name
 
-	// Set database condition
-	meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
-		Type:               ConditionDatabaseReady,
-		Status:             metav1.ConditionTrue,
-		Reason:             "DatabaseProvisioned",
-		Message:            "Managed PostgreSQL database is provisioned",
-		ObservedGeneration: instance.Generation,
-	})
+	setDatabaseCondition(instance, stsObj)
 
 	return nil
+}
+
+// setDatabaseCondition sets the DatabaseReady condition of a managed
+// database.
+//
+// While spec.database.managed.suspendPolicy=scale-to-zero stops the database,
+// the condition mirrors the suspended server workload: DatabaseSuspending
+// while the pod drains, DatabaseSuspended (True) once it is gone. When the
+// database starts again after such a stop, the condition is DatabaseResuming
+// (False) until the StatefulSet has a ready replica, and the server workload
+// and the backup CronJob wait for it. The previous reason is the only record
+// of the stop, so a running database that restarts for any other reason keeps
+// DatabaseProvisioned and nothing waits for it, as before.
+func setDatabaseCondition(instance *paperclipv1alpha1.Instance, sts *appsv1.StatefulSet) {
+	cond := metav1.Condition{
+		Type:               ConditionDatabaseReady,
+		Status:             metav1.ConditionTrue,
+		Reason:             ReasonDatabaseProvisioned,
+		Message:            "Managed PostgreSQL database is provisioned",
+		ObservedGeneration: instance.Generation,
+	}
+	switch {
+	case resources.ManagedDatabaseStopped(instance):
+		if sts.Status.Replicas == 0 {
+			cond.Reason = ReasonDatabaseSuspended
+			cond.Message = "Managed PostgreSQL scaled to zero (instance suspended, suspendPolicy scale-to-zero)"
+		} else {
+			cond.Status = metav1.ConditionFalse
+			cond.Reason = ReasonDatabaseSuspending
+			cond.Message = fmt.Sprintf("Managed PostgreSQL draining %d replicas (instance suspended, suspendPolicy scale-to-zero)",
+				sts.Status.Replicas)
+		}
+	case managedDatabaseHeld(instance) && !databaseStatefulSetReady(sts):
+		cond.Status = metav1.ConditionFalse
+		cond.Reason = ReasonDatabaseResuming
+		cond.Message = "Managed PostgreSQL is starting after a suspend; the server workload and the backup CronJob wait until it is ready"
+	}
+	meta.SetStatusCondition(&instance.Status.Conditions, cond)
+}
+
+// databaseStatefulSetReady reports whether the managed database StatefulSet
+// has observed its current spec and has a ready replica.
+func databaseStatefulSetReady(sts *appsv1.StatefulSet) bool {
+	return sts.Status.ObservedGeneration >= sts.Generation && sts.Status.ReadyReplicas > 0
+}
+
+// databaseSuspendReason reports whether the DatabaseReady condition records a
+// database stopped by spec.database.managed.suspendPolicy, or one still
+// starting after such a stop.
+func databaseSuspendReason(instance *paperclipv1alpha1.Instance) bool {
+	cond := meta.FindStatusCondition(instance.Status.Conditions, ConditionDatabaseReady)
+	if cond == nil {
+		return false
+	}
+	switch cond.Reason {
+	case ReasonDatabaseSuspending, ReasonDatabaseSuspended, ReasonDatabaseResuming:
+		return true
+	}
+	return false
+}
+
+// managedDatabaseHeld reports whether the managed database is stopped by its
+// suspend policy or still starting after such a stop. Called after
+// reconcileManagedDatabase, it reflects the current reconcile; the server
+// workload and the backup CronJob are held while it is true.
+func managedDatabaseHeld(instance *paperclipv1alpha1.Instance) bool {
+	return resources.IsManagedDatabase(instance) && databaseSuspendReason(instance)
 }
 
 func (r *InstanceReconciler) ensureDatabaseSecret(ctx context.Context, instance *paperclipv1alpha1.Instance) error {
@@ -837,6 +917,12 @@ func (r *InstanceReconciler) deleteStaleWorkload(ctx context.Context, instance *
 // workload, including HPA replica preservation and suspend handling.
 func (r *InstanceReconciler) reconcileDeployment(ctx context.Context, instance *paperclipv1alpha1.Instance, extraPodAnnotations map[string]string) error {
 	desired := resources.BuildDeployment(instance, extraPodAnnotations)
+	// Resuming after a suspendPolicy=scale-to-zero stop: keep the server at
+	// zero replicas until the managed database is ready again.
+	waitForDatabase := !instance.Spec.Suspended && managedDatabaseHeld(instance)
+	if waitForDatabase {
+		desired.Spec.Replicas = resources.Ptr(int32(0))
+	}
 	obj := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      desired.Name,
@@ -848,8 +934,9 @@ func (r *InstanceReconciler) reconcileDeployment(ctx context.Context, instance *
 		obj.Labels = desired.Labels
 		// When HPA is enabled, preserve the current replica count to avoid
 		// fighting the autoscaler on every reconcile. Suspended takes priority:
-		// scale-to-zero must win over the autoscaler's last-known count.
-		if as := instance.Spec.Availability.AutoScaling; as != nil && as.Enabled && obj.Spec.Replicas != nil && !instance.Spec.Suspended {
+		// scale-to-zero must win over the autoscaler's last-known count. So
+		// does waiting for the managed database after a suspend.
+		if as := instance.Spec.Availability.AutoScaling; as != nil && as.Enabled && obj.Spec.Replicas != nil && !instance.Spec.Suspended && !waitForDatabase {
 			desired.Spec.Replicas = obj.Spec.Replicas
 		}
 		obj.Spec = desired.Spec
@@ -878,6 +965,9 @@ func (r *InstanceReconciler) reconcileDeployment(ctx context.Context, instance *
 			reason = "DeploymentSuspending"
 			message = fmt.Sprintf("Deployment draining %d replicas (instance suspended)", obj.Status.Replicas)
 		}
+	} else if waitForDatabase {
+		reason = "DeploymentWaitingForDatabase"
+		message = "Deployment held at zero replicas until the managed PostgreSQL is ready (resuming after suspend)"
 	} else if obj.Status.ReadyReplicas > 0 {
 		status = metav1.ConditionTrue
 		reason = "DeploymentReady"
@@ -1005,6 +1095,12 @@ func (r *InstanceReconciler) warnPDBDrainSafety(instance *paperclipv1alpha1.Inst
 
 func (r *InstanceReconciler) reconcileStatefulSet(ctx context.Context, instance *paperclipv1alpha1.Instance, extraPodAnnotations map[string]string) error {
 	desired := resources.BuildStatefulSet(instance, extraPodAnnotations)
+	// Resuming after a suspendPolicy=scale-to-zero stop: keep the server at
+	// zero replicas until the managed database is ready again.
+	waitForDatabase := !instance.Spec.Suspended && managedDatabaseHeld(instance)
+	if waitForDatabase {
+		desired.Spec.Replicas = resources.Ptr(int32(0))
+	}
 	obj := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      desired.Name,
@@ -1016,8 +1112,9 @@ func (r *InstanceReconciler) reconcileStatefulSet(ctx context.Context, instance 
 		obj.Labels = desired.Labels
 		// When HPA is enabled, preserve the current replica count to avoid
 		// fighting the autoscaler on every reconcile. Suspended takes priority:
-		// scale-to-zero must win over the autoscaler's last-known count.
-		if as := instance.Spec.Availability.AutoScaling; as != nil && as.Enabled && obj.Spec.Replicas != nil && !instance.Spec.Suspended {
+		// scale-to-zero must win over the autoscaler's last-known count. So
+		// does waiting for the managed database after a suspend.
+		if as := instance.Spec.Availability.AutoScaling; as != nil && as.Enabled && obj.Spec.Replicas != nil && !instance.Spec.Suspended && !waitForDatabase {
 			desired.Spec.Replicas = obj.Spec.Replicas
 		}
 		obj.Spec = desired.Spec
@@ -1046,6 +1143,9 @@ func (r *InstanceReconciler) reconcileStatefulSet(ctx context.Context, instance 
 			reason = "StatefulSetSuspending"
 			message = fmt.Sprintf("StatefulSet draining %d replicas (instance suspended)", obj.Status.Replicas)
 		}
+	} else if waitForDatabase {
+		reason = "StatefulSetWaitingForDatabase"
+		message = "StatefulSet held at zero replicas until the managed PostgreSQL is ready (resuming after suspend)"
 	} else if obj.Status.ReadyReplicas > 0 {
 		status = metav1.ConditionTrue
 		reason = "StatefulSetReady"
@@ -1389,6 +1489,15 @@ func (r *InstanceReconciler) reconcileBackupCronJob(ctx context.Context, instanc
 		return fmt.Errorf("checking backup CronJob: %w", err)
 	}
 
+	// While the managed database is stopped by its suspend policy, or still
+	// starting after such a stop, hold the schedule: pg_dump would fail
+	// against a database that is down on purpose, and the catch-up run a
+	// CronJob starts when it is unsuspended must find the database ready.
+	holdForDatabase := managedDatabaseHeld(instance)
+	if holdForDatabase {
+		desired.Spec.Suspend = resources.Ptr(true)
+	}
+
 	obj := &batchv1.CronJob{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      desired.Name,
@@ -1405,11 +1514,15 @@ func (r *InstanceReconciler) reconcileBackupCronJob(ctx context.Context, instanc
 		return fmt.Errorf("reconciling backup CronJob: %w", err)
 	}
 
+	reason, message := "BackupProvisioned", "Backup CronJob is provisioned"
+	if holdForDatabase {
+		reason, message = "BackupSuspended", "Backup CronJob is suspended while the managed PostgreSQL is stopped or starting after a suspend"
+	}
 	meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
 		Type:               ConditionBackupReady,
 		Status:             metav1.ConditionTrue,
-		Reason:             "BackupProvisioned",
-		Message:            "Backup CronJob is provisioned",
+		Reason:             reason,
+		Message:            message,
 		ObservedGeneration: instance.Generation,
 	})
 	return nil
@@ -1526,11 +1639,15 @@ func (r *InstanceReconciler) updateStatus(ctx context.Context, instance *papercl
 	// Suspended: override phase and readiness. The workload is scaled to zero
 	// but all non-runtime resources remain managed.
 	if instance.Spec.Suspended {
+		message := "Instance is suspended (spec.suspended=true), workload scaled to zero"
+		if resources.ManagedDatabaseStopped(instance) {
+			message = "Instance is suspended (spec.suspended=true), workload and managed database scaled to zero"
+		}
 		meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
 			Type:               ConditionSuspended,
 			Status:             metav1.ConditionTrue,
 			Reason:             "Suspended",
-			Message:            "Instance is suspended (spec.suspended=true), workload scaled to zero",
+			Message:            message,
 			ObservedGeneration: instance.Generation,
 		})
 		meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{

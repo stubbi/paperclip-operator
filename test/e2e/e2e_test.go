@@ -380,6 +380,102 @@ spec:
 			}, 5*time.Minute, 10*time.Second).Should(Succeed())
 		})
 
+		// Builds on the previous spec: e2e-boot runs with a ready managed
+		// database. suspendPolicy scale-to-zero must stop the database while
+		// suspended, keep it stopped, keep its data, and start it before the
+		// app on resume.
+		It("stops the managed database while suspended with suspendPolicy scale-to-zero", func() {
+			const inst = "e2e-boot"
+			const db = inst + "-db"
+			const pvc = inst + "-db-data"
+			get := func(kind, name, jsonpath string) string {
+				out, _ := utils.Run(exec.Command("kubectl", "get", kind, name, "-n", instNS,
+					"-o", "jsonpath="+jsonpath))
+				return strings.TrimSpace(out)
+			}
+			psql := func(sql string) string {
+				out, err := utils.Run(exec.Command("kubectl", "exec", db+"-0", "-n", instNS, "--",
+					"psql", "-U", "paperclip", "-d", "paperclip", "-v", "ON_ERROR_STOP=1", "-tAc", sql))
+				Expect(err).NotTo(HaveOccurred(), "psql failed: %s", out)
+				return strings.TrimSpace(out)
+			}
+			dbPodGone := func() bool {
+				_, err := utils.Run(exec.Command("kubectl", "get", "pod", db+"-0", "-n", instNS))
+				return err != nil
+			}
+
+			By("writing a marker row into the managed database")
+			Eventually(stsReady(instNS, db), 2*time.Minute, 5*time.Second).Should(Succeed())
+			psql("CREATE TABLE IF NOT EXISTS e2e_suspend_marker (v text); INSERT INTO e2e_suspend_marker VALUES ('kept')")
+			pvcUID := get("pvc", pvc, "{.metadata.uid}")
+			Expect(pvcUID).NotTo(BeEmpty())
+
+			By("suspending the instance with suspendPolicy scale-to-zero")
+			out, err := utils.Run(exec.Command("kubectl", "patch", "instance", inst, "-n", instNS, "--type", "merge",
+				"-p", `{"spec":{"suspended":true,"database":{"managed":{"suspendPolicy":"scale-to-zero"}}}}`))
+			Expect(err).NotTo(HaveOccurred(), "patch failed: %s", out)
+
+			By("waiting for the database and app pods to be gone and the status to say so")
+			Eventually(func(g Gomega) {
+				g.Expect(get("statefulset", db, "{.spec.replicas}")).To(Equal("0"))
+				g.Expect(get("statefulset", inst, "{.spec.replicas}")).To(Equal("0"))
+				g.Expect(dbPodGone()).To(BeTrue(), "database pod still exists")
+				g.Expect(get("instance", inst, "{.status.phase}")).To(Equal("Suspended"))
+				g.Expect(get("instance", inst, `{.status.conditions[?(@.type=="DatabaseReady")].reason}`)).
+					To(Equal("DatabaseSuspended"))
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("scaling the database StatefulSet to 1 by hand: the operator puts it back to 0")
+			out, err = utils.Run(exec.Command("kubectl", "scale", "statefulset", db, "-n", instNS, "--replicas=1"))
+			Expect(err).NotTo(HaveOccurred(), "scale failed: %s", out)
+			Eventually(func(g Gomega) {
+				g.Expect(get("statefulset", db, "{.spec.replicas}")).To(Equal("0"))
+				g.Expect(dbPodGone()).To(BeTrue(), "database pod still exists")
+			}, 2*time.Minute, time.Second).Should(Succeed())
+
+			By("triggering more reconciles: the database stays at 0 replicas")
+			for i := 0; i < 6; i++ {
+				out, err = utils.Run(exec.Command("kubectl", "annotate", "instance", inst, "-n", instNS, "--overwrite",
+					fmt.Sprintf("e2e.paperclip.inc/reconcile-poke=%d", i)))
+				Expect(err).NotTo(HaveOccurred(), "annotate failed: %s", out)
+				time.Sleep(5 * time.Second)
+				Expect(get("statefulset", db, "{.spec.replicas}")).To(Equal("0"))
+				Expect(dbPodGone()).To(BeTrue(), "database pod came back while suspended")
+			}
+			Expect(get("pvc", pvc, "{.metadata.uid}")).To(Equal(pvcUID), "database PVC was replaced")
+
+			By("resuming: the app must not be scaled up before the database is ready")
+			out, err = utils.Run(exec.Command("kubectl", "patch", "instance", inst, "-n", instNS, "--type", "merge",
+				"-p", `{"spec":{"suspended":false}}`))
+			Expect(err).NotTo(HaveOccurred(), "patch failed: %s", out)
+			appScaled := false
+			for deadline := time.Now().Add(8 * time.Minute); time.Now().Before(deadline); time.Sleep(time.Second) {
+				// Read the app first: the database only turns ready once, so a
+				// later read cannot hide an app that started too early.
+				appReplicas := get("statefulset", inst, "{.spec.replicas}")
+				if appReplicas == "" || appReplicas == "0" {
+					continue
+				}
+				Expect(get("statefulset", db, "{.status.readyReplicas}")).To(Equal("1"),
+					"app StatefulSet scaled to %s before the managed database was ready", appReplicas)
+				appScaled = true
+				break
+			}
+			Expect(appScaled).To(BeTrue(), "app StatefulSet was not scaled up after resume")
+
+			By("waiting for the app to be ready again")
+			Eventually(stsReady(instNS, inst), 8*time.Minute, 10*time.Second).Should(Succeed())
+			Expect(get("instance", inst, `{.status.conditions[?(@.type=="DatabaseReady")].reason}`)).
+				To(Equal("DatabaseProvisioned"))
+			_, _ = fmt.Fprintf(GinkgoWriter, "database pod Ready at %s, app pod created at %s\n",
+				get("pod", db+"-0", `{.status.conditions[?(@.type=="Ready")].lastTransitionTime}`),
+				get("pod", inst+"-0", "{.metadata.creationTimestamp}"))
+
+			By("verifying the data and the PVC survived the stop")
+			Expect(get("pvc", pvc, "{.metadata.uid}")).To(Equal(pvcUID), "database PVC was replaced")
+			Expect(psql("SELECT v FROM e2e_suspend_marker")).To(Equal("kept"))
+		})
+
 		It("renders env for AWS Secrets Manager, E2B, and app-native backup", func() {
 			By("applying a feature-exercising Instance (embedded DB so no second Postgres)")
 			// mode is "authenticated" because this Instance runs the real app

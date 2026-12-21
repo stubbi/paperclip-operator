@@ -110,9 +110,12 @@ type InstanceSpec struct {
 	// +optional
 	ShareProcessNamespace *bool `json:"shareProcessNamespace,omitempty"`
 
-	// Suspended scales the workload to zero replicas when true. Non-runtime
-	// resources (Service, ConfigMap, RBAC, NetworkPolicy, PVC) remain fully
-	// managed. Set to false to resume normal operation.
+	// Suspended scales the Paperclip server workload (StatefulSet or
+	// Deployment) to zero replicas when true. Non-runtime resources (Service,
+	// ConfigMap, RBAC, NetworkPolicy, PVC) remain fully managed. The managed
+	// PostgreSQL StatefulSet (spec.database.mode managed) keeps running unless
+	// spec.database.managed.suspendPolicy is "scale-to-zero". Set to false to
+	// resume normal operation.
 	// +kubebuilder:default=false
 	// +optional
 	Suspended bool `json:"suspended,omitempty"`
@@ -327,7 +330,31 @@ type ManagedDatabaseSpec struct {
 	// Resources specifies compute resources for the PostgreSQL container.
 	// +optional
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
+
+	// SuspendPolicy selects what happens to the managed PostgreSQL
+	// StatefulSet while spec.suspended is true.
+	//  - "keep-running" (default): the database keeps running while the
+	//    server workload is scaled to zero.
+	//  - "scale-to-zero": the database StatefulSet is scaled to zero replicas
+	//    together with the server workload, and the backup CronJob (if any)
+	//    is suspended. The database PVC, Service, Secret and NetworkPolicy
+	//    are kept. On resume the database starts first; the server workload
+	//    and the backup CronJob wait until it is ready.
+	// The policy has no effect while spec.suspended is false.
+	// +kubebuilder:validation:Enum=keep-running;scale-to-zero
+	// +kubebuilder:default=keep-running
+	// +optional
+	SuspendPolicy string `json:"suspendPolicy,omitempty"`
 }
+
+const (
+	// ManagedDatabaseSuspendKeepRunning keeps the managed PostgreSQL running
+	// while the instance is suspended.
+	ManagedDatabaseSuspendKeepRunning = "keep-running"
+	// ManagedDatabaseSuspendScaleToZero scales the managed PostgreSQL to zero
+	// replicas while the instance is suspended.
+	ManagedDatabaseSuspendScaleToZero = "scale-to-zero"
+)
 
 // AuthSpec configures authentication.
 type AuthSpec struct {

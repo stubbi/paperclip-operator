@@ -129,6 +129,30 @@ func WorkloadReplicas(instance *paperclipv1alpha1.Instance) int32 {
 	return EffectiveReplicas(instance)
 }
 
+// IsManagedDatabase reports whether the operator runs PostgreSQL for the
+// instance: spec.database.mode is "managed" or unset.
+func IsManagedDatabase(instance *paperclipv1alpha1.Instance) bool {
+	return instance.Spec.Database.Mode == managedMode || instance.Spec.Database.Mode == ""
+}
+
+// ManagedDatabaseStopped reports whether the managed PostgreSQL StatefulSet
+// is scaled to zero: the instance is suspended and
+// spec.database.managed.suspendPolicy is "scale-to-zero". An unset policy
+// means "keep-running", so the database keeps running while suspended.
+func ManagedDatabaseStopped(instance *paperclipv1alpha1.Instance) bool {
+	return IsManagedDatabase(instance) && instance.Spec.Suspended &&
+		instance.Spec.Database.Managed.SuspendPolicy == paperclipv1alpha1.ManagedDatabaseSuspendScaleToZero
+}
+
+// DatabaseReplicas returns the replica count for the managed PostgreSQL
+// StatefulSet: 0 while ManagedDatabaseStopped, 1 otherwise.
+func DatabaseReplicas(instance *paperclipv1alpha1.Instance) int32 {
+	if ManagedDatabaseStopped(instance) {
+		return 0
+	}
+	return 1
+}
+
 // UseDeploymentWorkload returns true when the server should run as a
 // Deployment: explicit spec.workload=Deployment, or auto with no
 // persistence and a non-embedded database.

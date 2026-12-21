@@ -112,7 +112,7 @@ func BuildDatabaseStatefulSet(instance *paperclipv1alpha1.Instance) *appsv1.Stat
 		},
 	}
 
-	replicas := int32(1)
+	replicas := DatabaseReplicas(instance)
 
 	sts := &appsv1.StatefulSet{
 		ObjectMeta: ObjectMeta(instance, DatabaseStatefulSetName(instance)),

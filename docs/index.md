@@ -21,7 +21,9 @@ resources.
 - Networking via Service plus optional Ingress or Gateway API HTTPRoute.
 - Security defaults: non-root pod, dropped capabilities, NetworkPolicy
   isolation, and PID-namespace sharing for zombie-process reaping.
-- Scale-to-zero suspend via `spec.suspended`.
+- Scale-to-zero suspend via `spec.suspended`. The managed PostgreSQL keeps
+  running by default; set `spec.database.managed.suspendPolicy: scale-to-zero`
+  to stop it too.
 - Observability: Prometheus metrics, optional ServiceMonitor, PrometheusRule
   alerts, and Grafana dashboard ConfigMaps.
 - High availability: HorizontalPodAutoscaler, PodDisruptionBudget, topology
