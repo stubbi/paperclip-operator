@@ -121,6 +121,12 @@ const (
 	// AnnotationResolvedDigest is the pod template annotation that records the current resolved digest.
 	// Changing this annotation triggers a rolling restart.
 	AnnotationResolvedDigest = "paperclip.inc/resolved-digest"
+
+	// AnnotationDatabaseStopped marks the managed database StatefulSet as
+	// stopped by spec.database.managed.suspendPolicy=scale-to-zero. It is set
+	// in the update that scales the StatefulSet to zero and removed once the
+	// database is ready again.
+	AnnotationDatabaseStopped = "paperclip.inc/database-stopped"
 )
 
 // InstanceReconciler reconciles a Instance object.
@@ -664,6 +670,8 @@ func (r *InstanceReconciler) reconcileManagedDatabase(ctx context.Context, insta
 		},
 	}
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, stsObj, func() error {
+		// Before the spec is replaced: this reads the replicas as last applied.
+		recordDatabaseStop(instance, stsObj)
 		stsObj.Labels = desiredSts.Labels
 		stsObj.Spec = desiredSts.Spec
 		return controllerutil.SetControllerReference(instance, stsObj, r.Scheme)
@@ -678,6 +686,23 @@ func (r *InstanceReconciler) reconcileManagedDatabase(ctx context.Context, insta
 	return nil
 }
 
+// recordDatabaseStop keeps the record of a suspendPolicy=scale-to-zero stop on
+// the database StatefulSet, as AnnotationDatabaseStopped. The annotation is
+// written in the same update as the zero replicas, so an operator that stops
+// right after that update, or that cannot write the instance status, still
+// finds the stop on the next reconcile. It stays while the database starts
+// again and is removed once the database is ready. sts is the StatefulSet as
+// read from the API server, before the desired spec is applied.
+func recordDatabaseStop(instance *paperclipv1alpha1.Instance, sts *appsv1.StatefulSet) {
+	if resources.ManagedDatabaseStopped(instance) {
+		metav1.SetMetaDataAnnotation(&sts.ObjectMeta, AnnotationDatabaseStopped, "true")
+		return
+	}
+	if databaseStatefulSetReady(sts) {
+		delete(sts.Annotations, AnnotationDatabaseStopped)
+	}
+}
+
 // setDatabaseCondition sets the DatabaseReady condition of a managed
 // database.
 //
@@ -686,9 +711,10 @@ func (r *InstanceReconciler) reconcileManagedDatabase(ctx context.Context, insta
 // while the pod drains, DatabaseSuspended (True) once it is gone. When the
 // database starts again after such a stop, the condition is DatabaseResuming
 // (False) until the StatefulSet has a ready replica, and the server workload
-// and the backup CronJob wait for it. The previous reason is the only record
-// of the stop, so a running database that restarts for any other reason keeps
-// DatabaseProvisioned and nothing waits for it, as before.
+// and the backup CronJob wait for it. The stop is read from the StatefulSet
+// (see recordDatabaseStop), so a database that starts for the first time, or
+// that restarts for any other reason, keeps DatabaseProvisioned and nothing
+// waits for it, as before.
 func setDatabaseCondition(instance *paperclipv1alpha1.Instance, sts *appsv1.StatefulSet) {
 	cond := metav1.Condition{
 		Type:               ConditionDatabaseReady,
@@ -708,7 +734,7 @@ func setDatabaseCondition(instance *paperclipv1alpha1.Instance, sts *appsv1.Stat
 			cond.Message = fmt.Sprintf("Managed PostgreSQL draining %d replicas (instance suspended, suspendPolicy scale-to-zero)",
 				sts.Status.Replicas)
 		}
-	case managedDatabaseHeld(instance) && !databaseStatefulSetReady(sts):
+	case metav1.HasAnnotation(sts.ObjectMeta, AnnotationDatabaseStopped):
 		cond.Status = metav1.ConditionFalse
 		cond.Reason = ReasonDatabaseResuming
 		cond.Message = "Managed PostgreSQL is starting after a suspend; the server workload and the backup CronJob wait until it is ready"
@@ -716,10 +742,14 @@ func setDatabaseCondition(instance *paperclipv1alpha1.Instance, sts *appsv1.Stat
 	meta.SetStatusCondition(&instance.Status.Conditions, cond)
 }
 
-// databaseStatefulSetReady reports whether the managed database StatefulSet
-// has observed its current spec and has a ready replica.
+// databaseStatefulSetReady reports whether the managed database StatefulSet is
+// meant to run, has observed its current spec and has a ready replica.
+// ReadyReplicas alone also counts a pod that is still shutting down after a
+// stop; UpdatedReplicas leaves terminating pods out.
 func databaseStatefulSetReady(sts *appsv1.StatefulSet) bool {
-	return sts.Status.ObservedGeneration >= sts.Generation && sts.Status.ReadyReplicas > 0
+	return sts.Spec.Replicas != nil && *sts.Spec.Replicas > 0 &&
+		sts.Status.ObservedGeneration >= sts.Generation &&
+		sts.Status.UpdatedReplicas > 0 && sts.Status.ReadyReplicas > 0
 }
 
 // databaseSuspendReason reports whether the DatabaseReady condition records a

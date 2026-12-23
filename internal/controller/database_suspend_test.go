@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -30,6 +31,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	paperclipv1alpha1 "github.com/paperclipinc/paperclip-operator/api/v1alpha1"
@@ -45,6 +48,64 @@ func drainEvents(rec *record.FakeRecorder) {
 			return
 		}
 	}
+}
+
+// noStatusClient returns a client that cannot write any status.
+func noStatusClient() client.Client {
+	c, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	return interceptor.NewClient(c, interceptor.Funcs{
+		SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+			return fmt.Errorf("injected: status write failed")
+		},
+	})
+}
+
+// stoppingClient returns a client that stands in for an operator that stops
+// right after it updated the StatefulSet key: that update goes through, every
+// later write fails.
+func stoppingClient(key types.NamespacedName) client.Client {
+	c, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	stopped := false
+	gone := fmt.Errorf("injected: the operator stopped")
+	return interceptor.NewClient(c, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if stopped {
+				return gone
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if stopped {
+				return gone
+			}
+			if err := c.Update(ctx, obj, opts...); err != nil {
+				return err
+			}
+			_, isSts := obj.(*appsv1.StatefulSet)
+			stopped = isSts && client.ObjectKeyFromObject(obj) == key
+			return nil
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if stopped {
+				return gone
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if stopped {
+				return gone
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if stopped {
+				return gone
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
 }
 
 // These specs cover spec.database.managed.suspendPolicy. envtest runs no
@@ -111,6 +172,21 @@ var _ = Describe("Managed database suspend policy", func() {
 		ExpectWithOffset(1, k8sClient.Get(ctx, dbKey(nn), sts)).To(Succeed())
 		sts.Status = appsv1.StatefulSetStatus{ObservedGeneration: sts.Generation}
 		ExpectWithOffset(1, k8sClient.Status().Update(ctx, sts)).To(Succeed())
+	}
+
+	// markDatabaseTerminating stands in for the StatefulSet controller while the
+	// stopped pod still shuts down: it counts as ready but not as updated.
+	markDatabaseTerminating := func(nn types.NamespacedName) {
+		sts := &appsv1.StatefulSet{}
+		ExpectWithOffset(1, k8sClient.Get(ctx, dbKey(nn), sts)).To(Succeed())
+		sts.Status = appsv1.StatefulSetStatus{ObservedGeneration: sts.Generation, Replicas: 1, ReadyReplicas: 1, AvailableReplicas: 1}
+		ExpectWithOffset(1, k8sClient.Status().Update(ctx, sts)).To(Succeed())
+	}
+
+	stopRecorded := func(nn types.NamespacedName) bool {
+		sts := &appsv1.StatefulSet{}
+		ExpectWithOffset(1, k8sClient.Get(ctx, dbKey(nn), sts)).To(Succeed())
+		return metav1.HasAnnotation(sts.ObjectMeta, AnnotationDatabaseStopped)
 	}
 
 	backupSpec := func() *paperclipv1alpha1.BackupSpec {
@@ -369,6 +445,142 @@ var _ = Describe("Managed database suspend policy", func() {
 		Entry("Deployment, database kept running", "dbsuspend-hpa-deploy-keep", "Deployment", "keep-running"),
 	)
 
+	// The database is scaled to zero before the instance status is written, so
+	// the resume must not depend on that status.
+	DescribeTable("starts the database first when the suspend was not saved in the status",
+		func(name, workload, cut string) {
+			nn := types.NamespacedName{Name: name, Namespace: "default"}
+			defer cleanup(nn)
+
+			serverReplicas := func() int32 {
+				if workload == "Deployment" {
+					deploy := &appsv1.Deployment{}
+					ExpectWithOffset(1, k8sClient.Get(ctx, nn, deploy)).To(Succeed())
+					return *deploy.Spec.Replicas
+				}
+				return stsReplicas(nn)
+			}
+			reconcileCut := func(c client.Client) {
+				r := &InstanceReconciler{Client: c, Scheme: k8sClient.Scheme()}
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+				ExpectWithOffset(1, err).To(MatchError(ContainSubstring("injected")))
+			}
+
+			instance := &paperclipv1alpha1.Instance{
+				ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+				Spec: paperclipv1alpha1.InstanceSpec{
+					Image:    paperclipv1alpha1.ImageSpec{Tag: "v1.0.0"},
+					Workload: workload,
+					Storage: paperclipv1alpha1.StorageSpec{
+						Persistence: paperclipv1alpha1.PersistenceSpec{Enabled: resources.Ptr(false)},
+					},
+					Database: paperclipv1alpha1.DatabaseSpec{
+						Mode:    "managed",
+						Managed: paperclipv1alpha1.ManagedDatabaseSpec{SuspendPolicy: "scale-to-zero"},
+					},
+					Backup: backupSpec(),
+				},
+			}
+			r := &InstanceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+
+			if cut == "no status at all" {
+				By("creating a suspended Instance whose status is never written")
+				instance.Spec.Suspended = true
+				Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+				reconcileN(ctx, r, nn, 1) // adds the finalizer
+				reconcileCut(noStatusClient())
+				Expect(condition(nn, ConditionDatabaseReady)).To(BeNil())
+			} else {
+				By("running the Instance with a ready database")
+				Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+				reconcileN(ctx, r, nn, 2)
+				markDatabaseReady(nn)
+				reconcileN(ctx, r, nn, 1)
+				Expect(serverReplicas()).To(Equal(int32(1)))
+				Expect(cronJobSuspended(nn)).To(BeFalse())
+
+				By("suspending: the database is scaled to zero, the status is not saved")
+				updateInstance(nn, func(i *paperclipv1alpha1.Instance) { i.Spec.Suspended = true })
+				if cut == "operator stops" {
+					reconcileCut(stoppingClient(dbKey(nn)))
+				} else {
+					reconcileCut(noStatusClient())
+				}
+				Expect(condition(nn, ConditionDatabaseReady).Reason).To(Equal("DatabaseProvisioned"))
+			}
+			Expect(stsReplicas(dbKey(nn))).To(Equal(int32(0)))
+			markDatabaseStopped(nn)
+
+			By("resuming, with one more reconcile that cannot save the status")
+			updateInstance(nn, func(i *paperclipv1alpha1.Instance) { i.Spec.Suspended = false })
+			reconcileCut(noStatusClient())
+			Expect(stsReplicas(dbKey(nn))).To(Equal(int32(1)))
+			Expect(serverReplicas()).To(Equal(int32(0)))
+			Expect(cronJobSuspended(nn)).To(BeTrue())
+
+			By("reconciling normally: the server and the backup schedule still wait")
+			reconcileN(ctx, r, nn, 2)
+			Expect(serverReplicas()).To(Equal(int32(0)))
+			Expect(cronJobSuspended(nn)).To(BeTrue())
+			Expect(condition(nn, ConditionDatabaseReady).Status).To(Equal(metav1.ConditionFalse))
+			Expect(condition(nn, ConditionDatabaseReady).Reason).To(Equal("DatabaseResuming"))
+
+			By("marking the database ready: both are released and the record is gone")
+			markDatabaseReady(nn)
+			reconcileN(ctx, r, nn, 1)
+			Expect(serverReplicas()).To(Equal(int32(1)))
+			Expect(cronJobSuspended(nn)).To(BeFalse())
+			Expect(condition(nn, ConditionDatabaseReady).Reason).To(Equal("DatabaseProvisioned"))
+			Expect(stopRecorded(nn)).To(BeFalse())
+		},
+		Entry("StatefulSet, the status write fails", "dbsuspend-lost-sts", "StatefulSet", "status write fails"),
+		Entry("Deployment, the status write fails", "dbsuspend-lost-deploy", "Deployment", "status write fails"),
+		Entry("StatefulSet, the operator stops after the database update", "dbsuspend-cut-sts", "StatefulSet", "operator stops"),
+		Entry("Deployment, the operator stops after the database update", "dbsuspend-cut-deploy", "Deployment", "operator stops"),
+		Entry("StatefulSet, no status was ever written", "dbsuspend-none-sts", "StatefulSet", "no status at all"),
+		Entry("Deployment, no status was ever written", "dbsuspend-none-deploy", "Deployment", "no status at all"),
+	)
+
+	It("does not take a database pod that is still shutting down for a ready one", func() {
+		nn := types.NamespacedName{Name: "dbsuspend-quick", Namespace: "default"}
+		defer cleanup(nn)
+
+		Expect(k8sClient.Create(ctx, &paperclipv1alpha1.Instance{
+			ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+			Spec: paperclipv1alpha1.InstanceSpec{
+				Image: paperclipv1alpha1.ImageSpec{Tag: "v1.0.0"},
+				Database: paperclipv1alpha1.DatabaseSpec{
+					Mode:    "managed",
+					Managed: paperclipv1alpha1.ManagedDatabaseSpec{SuspendPolicy: "scale-to-zero"},
+				},
+				Backup: backupSpec(),
+			},
+		})).To(Succeed())
+		r := &InstanceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+		reconcileN(ctx, r, nn, 2)
+		markDatabaseReady(nn)
+		reconcileN(ctx, r, nn, 1)
+
+		By("suspending and resuming while the old pod is still terminating")
+		updateInstance(nn, func(i *paperclipv1alpha1.Instance) { i.Spec.Suspended = true })
+		reconcileN(ctx, r, nn, 1)
+		markDatabaseTerminating(nn)
+		updateInstance(nn, func(i *paperclipv1alpha1.Instance) { i.Spec.Suspended = false })
+		reconcileN(ctx, r, nn, 1)
+		markDatabaseTerminating(nn)
+		reconcileN(ctx, r, nn, 2)
+		Expect(stsReplicas(dbKey(nn))).To(Equal(int32(1)))
+		Expect(stsReplicas(nn)).To(Equal(int32(0)))
+		Expect(cronJobSuspended(nn)).To(BeTrue())
+		Expect(condition(nn, ConditionDatabaseReady).Reason).To(Equal("DatabaseResuming"))
+
+		By("marking the new pod ready: the server and the backup schedule are released")
+		markDatabaseReady(nn)
+		reconcileN(ctx, r, nn, 1)
+		Expect(stsReplicas(nn)).To(Equal(int32(1)))
+		Expect(cronJobSuspended(nn)).To(BeFalse())
+	})
+
 	It("starts the database again when the policy goes back to keep-running while suspended", func() {
 		nn := types.NamespacedName{Name: "dbsuspend-policy-switch", Namespace: "default"}
 		defer cleanup(nn)
@@ -500,8 +712,34 @@ var _ = Describe("Managed database suspend policy", func() {
 		Expect(condition(nn, ConditionDatabaseReady).Reason).To(Equal("DatabaseProvisioned"))
 	})
 
-	It("does not wait for the database on first start or after an unrelated database restart", func() {
+	It("does not wait for the database on first provisioning", func() {
 		nn := types.NamespacedName{Name: "dbsuspend-running", Namespace: "default"}
+		defer cleanup(nn)
+
+		Expect(k8sClient.Create(ctx, &paperclipv1alpha1.Instance{
+			ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+			Spec: paperclipv1alpha1.InstanceSpec{
+				Image: paperclipv1alpha1.ImageSpec{Tag: "v1.0.0"},
+				Database: paperclipv1alpha1.DatabaseSpec{
+					Mode:    "managed",
+					Managed: paperclipv1alpha1.ManagedDatabaseSpec{SuspendPolicy: "scale-to-zero"},
+				},
+				Backup: backupSpec(),
+			},
+		})).To(Succeed())
+		r := &InstanceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+
+		By("the database has no ready replica yet, the server starts anyway (unchanged)")
+		reconcileN(ctx, r, nn, 3)
+		Expect(stsReplicas(dbKey(nn))).To(Equal(int32(1)))
+		Expect(stsReplicas(nn)).To(Equal(int32(1)))
+		Expect(cronJobSuspended(nn)).To(BeFalse())
+		Expect(condition(nn, ConditionDatabaseReady).Reason).To(Equal("DatabaseProvisioned"))
+		Expect(stopRecorded(nn)).To(BeFalse())
+	})
+
+	It("does not wait for a database that restarts for another reason", func() {
+		nn := types.NamespacedName{Name: "dbsuspend-restart", Namespace: "default"}
 		defer cleanup(nn)
 
 		Expect(k8sClient.Create(ctx, &paperclipv1alpha1.Instance{
@@ -515,12 +753,26 @@ var _ = Describe("Managed database suspend policy", func() {
 			},
 		})).To(Succeed())
 		r := &InstanceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+		reconcileN(ctx, r, nn, 2)
+		markDatabaseReady(nn)
+		reconcileN(ctx, r, nn, 1)
 
-		By("first provisioning: the database has no ready replica yet, the server starts anyway (unchanged)")
-		reconcileN(ctx, r, nn, 3)
+		By("losing the database pod: the server keeps running")
+		markDatabaseStopped(nn)
+		reconcileN(ctx, r, nn, 2)
+		Expect(stsReplicas(nn)).To(Equal(int32(1)))
+		Expect(condition(nn, ConditionDatabaseReady).Reason).To(Equal("DatabaseProvisioned"))
+
+		By("scaling the database to zero by hand: it is undone and the server keeps running")
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, dbKey(nn), sts)).To(Succeed())
+		sts.Spec.Replicas = resources.Ptr(int32(0))
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		reconcileN(ctx, r, nn, 2)
 		Expect(stsReplicas(dbKey(nn))).To(Equal(int32(1)))
 		Expect(stsReplicas(nn)).To(Equal(int32(1)))
 		Expect(condition(nn, ConditionDatabaseReady).Reason).To(Equal("DatabaseProvisioned"))
+		Expect(stopRecorded(nn)).To(BeFalse())
 	})
 
 	It("leaves external and embedded databases alone", func() {
