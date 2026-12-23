@@ -263,6 +263,19 @@ spec:
 
 The operator provisions a dedicated PostgreSQL StatefulSet, Service, and PVC. Credentials are auto-generated and stored in a managed Secret. Data checksums are enabled and `stop_mode` is set to `fast` for graceful shutdown.
 
+**Stopping the database while suspended.** `spec.suspended: true` scales the Paperclip server to zero; the managed PostgreSQL keeps running by default (`suspendPolicy: keep-running`). To stop it as well:
+
+```yaml
+spec:
+  suspended: true
+  database:
+    mode: managed
+    managed:
+      suspendPolicy: scale-to-zero   # default: keep-running
+```
+
+While the instance is suspended, the database StatefulSet is scaled to zero and the backup CronJob (if any) is suspended. The database PVC, Service, Secret, and NetworkPolicy stay, so the data is kept. `DatabaseReady` reports reason `DatabaseSuspended`. On resume (`spec.suspended: false`) the database starts first: until it is ready, `DatabaseReady` is `False` with reason `DatabaseResuming`, the server workload stays at zero replicas, and the backup CronJob stays suspended. The policy has no effect for `embedded` and `external` databases.
+
 #### External database
 
 ```yaml
@@ -697,6 +710,8 @@ spec:
 ```
 
 When auto-scaling is enabled, the HPA owns the replica count: the operator preserves the workload's current `replicas` on every reconcile, and `spec.availability.replicas` (including writes via `kubectl scale`) is ignored.
+
+An HPA does not act on a workload that is at zero replicas. When an auto-scaled instance resumes from `spec.suspended: true`, the operator therefore starts the server at `minReplicas` (after the managed database is ready, if `suspendPolicy: scale-to-zero` stopped it), and the HPA takes over from there. To stop an auto-scaled instance, use `spec.suspended`: the operator undoes a manual scale of the workload to zero.
 
 #### Pod Disruption Budget
 

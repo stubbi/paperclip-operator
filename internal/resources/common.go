@@ -129,6 +129,46 @@ func WorkloadReplicas(instance *paperclipv1alpha1.Instance) int32 {
 	return EffectiveReplicas(instance)
 }
 
+// AutoscaledReplicas returns the replica count to apply to a server workload
+// that an enabled HPA scales, given the workload's current count. The current
+// count is kept so the operator does not fight the autoscaler. A count of
+// zero is what a suspend leaves behind, and an HPA does not act on a target
+// that is at zero, so the workload starts again at autoScaling.minReplicas
+// (at least one) and the HPA takes over from there.
+func AutoscaledReplicas(instance *paperclipv1alpha1.Instance, current int32) int32 {
+	if current > 0 {
+		return current
+	}
+	if as := instance.Spec.Availability.AutoScaling; as != nil && as.MinReplicas != nil && *as.MinReplicas > 1 {
+		return *as.MinReplicas
+	}
+	return 1
+}
+
+// IsManagedDatabase reports whether the operator runs PostgreSQL for the
+// instance: spec.database.mode is "managed" or unset.
+func IsManagedDatabase(instance *paperclipv1alpha1.Instance) bool {
+	return instance.Spec.Database.Mode == managedMode || instance.Spec.Database.Mode == ""
+}
+
+// ManagedDatabaseStopped reports whether the managed PostgreSQL StatefulSet
+// is scaled to zero: the instance is suspended and
+// spec.database.managed.suspendPolicy is "scale-to-zero". An unset policy
+// means "keep-running", so the database keeps running while suspended.
+func ManagedDatabaseStopped(instance *paperclipv1alpha1.Instance) bool {
+	return IsManagedDatabase(instance) && instance.Spec.Suspended &&
+		instance.Spec.Database.Managed.SuspendPolicy == paperclipv1alpha1.ManagedDatabaseSuspendScaleToZero
+}
+
+// DatabaseReplicas returns the replica count for the managed PostgreSQL
+// StatefulSet: 0 while ManagedDatabaseStopped, 1 otherwise.
+func DatabaseReplicas(instance *paperclipv1alpha1.Instance) int32 {
+	if ManagedDatabaseStopped(instance) {
+		return 0
+	}
+	return 1
+}
+
 // UseDeploymentWorkload returns true when the server should run as a
 // Deployment: explicit spec.workload=Deployment, or auto with no
 // persistence and a non-embedded database.

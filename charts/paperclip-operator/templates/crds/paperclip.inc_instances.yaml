@@ -2183,6 +2183,23 @@ spec:
                         description: StorageSize is the PVC size for PostgreSQL data.
                         pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                         x-kubernetes-int-or-string: true
+                      suspendPolicy:
+                        default: keep-running
+                        description: |-
+                          SuspendPolicy selects what happens to the managed PostgreSQL
+                          StatefulSet while spec.suspended is true.
+                           - "keep-running" (default): the database keeps running while the
+                             server workload is scaled to zero.
+                           - "scale-to-zero": the database StatefulSet is scaled to zero replicas
+                             together with the server workload, and the backup CronJob (if any)
+                             is suspended. The database PVC, Service, Secret and NetworkPolicy
+                             are kept. On resume the database starts first; the server workload
+                             and the backup CronJob wait until it is ready.
+                          The policy has no effect while spec.suspended is false.
+                        enum:
+                        - keep-running
+                        - scale-to-zero
+                        type: string
                     type: object
                   mode:
                     default: managed
@@ -8522,9 +8539,12 @@ spec:
               suspended:
                 default: false
                 description: |-
-                  Suspended scales the workload to zero replicas when true. Non-runtime
-                  resources (Service, ConfigMap, RBAC, NetworkPolicy, PVC) remain fully
-                  managed. Set to false to resume normal operation.
+                  Suspended scales the Paperclip server workload (StatefulSet or
+                  Deployment) to zero replicas when true. Non-runtime resources (Service,
+                  ConfigMap, RBAC, NetworkPolicy, PVC) remain fully managed. The managed
+                  PostgreSQL StatefulSet (spec.database.mode managed) keeps running unless
+                  spec.database.managed.suspendPolicy is "scale-to-zero". Set to false to
+                  resume normal operation.
                 type: boolean
               tailscale:
                 description: |-
